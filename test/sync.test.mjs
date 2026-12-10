@@ -121,3 +121,9 @@ test("opencode.md uses verified OpenCode v2.5.1 tool names and current model exa
     assert.ok(adapter.includes(required), `Expected docs/harness/opencode.md to include ${required}`);
   }
 });
+
+test("package.json has zero runtime or peer dependencies so Git installs pull no npm packages", () => {
+  const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
+  assert.equal(pkg.dependencies, undefined);
+  assert.equal(pkg.peerDependencies, undefined);
+});

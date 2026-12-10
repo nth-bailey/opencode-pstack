@@ -19,9 +19,6 @@
     "docs/harness/opencode.md",
     "scripts/install.mjs"
   ],
-  "peerDependencies": {
-    "@opencode/plugin": "^2.0.0 || ^0.0.0-dev"
-  },
   "scripts": {
     "sync": "node scripts/sync-pstack.mjs",
     "check": "node scripts/check.mjs",
