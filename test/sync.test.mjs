@@ -102,3 +102,22 @@ test("install.mjs installs into a target directory and uninstalls cleanly", () =
     rmSync(target, { recursive: true, force: true });
   }
 });
+
+test("opencode.md uses verified OpenCode v2.5.1 tool names and current model examples", () => {
+  const adapter = readFileSync(join(ROOT, "docs", "harness", "opencode.md"), "utf8");
+  assert.doesNotMatch(adapter, /\bsession-search\b/);
+  assert.doesNotMatch(adapter, /\bopencode export\b/);
+
+  for (const required of [
+    "opencode.session.search",
+    "opencode.session.read",
+    "opencode.models",
+    "opencode session list",
+    "opencode session export",
+    "anthropic/claude-opus-5-5",
+    "google/gemini-4-neon",
+    "openai/gpt-5.6",
+  ]) {
+    assert.ok(adapter.includes(required), `Expected docs/harness/opencode.md to include ${required}`);
+  }
+});
