@@ -1,0 +1,32 @@
+{
+  "name": "opencode-pstack",
+  "version": "0.1.0",
+  "description": "OpenCode port-forward of poteto's pstack plugin (cursor/plugins/pstack) with automated upstream sync",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nth-bailey/opencode-pstack.git"
+  },
+  "exports": {
+    ".": "./index.ts",
+    "./server": "./index.ts"
+  },
+  "files": [
+    "index.ts",
+    "bundle",
+    "upstream.json",
+    "docs/harness/opencode.md",
+    "scripts/install.mjs"
+  ],
+  "peerDependencies": {
+    "@opencode/plugin": "^2.0.0 || ^0.0.0-dev"
+  },
+  "scripts": {
+    "sync": "node scripts/sync-pstack.mjs",
+    "check": "node scripts/check.mjs",
+    "test": "node --test test/*.test.mjs",
+    "install:local": "node scripts/install.mjs",
+    "uninstall:local": "node scripts/install.mjs --uninstall"
+  }
+}

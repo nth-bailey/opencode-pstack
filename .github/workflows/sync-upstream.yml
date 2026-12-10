@@ -1,0 +1,198 @@
+name: Sync upstream pstack
+
+on:
+  schedule:
+    - cron: "0 * * * *"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Upstream git ref (branch, tag, or commit SHA) in cursor/plugins"
+        required: false
+        default: "main"
+        type: string
+      force:
+        description: "Run sync even when upstream commit SHA matches upstream.json"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: sync-upstream-pstack
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check latest upstream commit touching pstack/
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_INPUT: ${{ inputs.ref || 'main' }}
+          FORCE_INPUT: ${{ inputs.force || 'false' }}
+        run: |
+          node <<'EOF'
+          const fs = require("node:fs");
+          const ref = process.env.REF_INPUT || "main";
+          const force = process.env.FORCE_INPUT === "true";
+          const current = JSON.parse(fs.readFileSync("upstream.json", "utf8"));
+
+          async function run() {
+            const url = `https://api.github.com/repos/cursor/plugins/commits?path=pstack&sha=${encodeURIComponent(ref)}&per_page=1`;
+            const res = await fetch(url, {
+              headers: {
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "opencode-pstack-sync",
+                ...(process.env.GH_TOKEN ? { "Authorization": `Bearer ${process.env.GH_TOKEN}` } : {}),
+              },
+            });
+            if (!res.ok) {
+              throw new Error(`GitHub API error ${res.status}: ${await res.text()}`);
+            }
+            const commits = await res.json();
+            if (!Array.isArray(commits) || commits.length === 0) {
+              throw new Error(`No commits found for cursor/plugins pstack at ref ${ref}`);
+            }
+            const latest = commits[0];
+            const latestSha = latest.sha;
+            const message = (latest.commit?.message || "").split("\n")[0];
+            const out = [
+              `latest_sha=${latestSha}`,
+              `current_sha=${current.commit}`,
+              `commit_message=${message}`,
+              `needs_sync=${force || latestSha !== current.commit}`,
+            ];
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `${out.join("\n")}\n`);
+            console.log(`Current commit: ${current.commit}`);
+            console.log(`Latest upstream pstack commit: ${latestSha} (${message})`);
+          }
+          run().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          EOF
+
+      - name: Exit early if already up to date
+        if: steps.upstream.outputs.needs_sync != 'true'
+        run: echo "Already up to date with cursor/plugins/pstack at ${{ steps.upstream.outputs.latest_sha }}."
+
+      - name: Sync pstack bundle and run validation
+        if: steps.upstream.outputs.needs_sync == 'true'
+        id: sync
+        run: |
+          set +e
+          node scripts/sync-pstack.mjs --ref "${{ steps.upstream.outputs.latest_sha }}" --allow-check-failure --report /tmp/sync-report.json
+          node scripts/check.mjs > /tmp/check.log 2>&1
+          CHECK_EXIT=$?
+          npm test > /tmp/test.log 2>&1
+          TEST_EXIT=$?
+          set -e
+
+          if [ "$CHECK_EXIT" -eq 0 ] && [ "$TEST_EXIT" -eq 0 ]; then
+            echo "checks_ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "checks_ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Exit if sync produced no file changes
+        if: steps.upstream.outputs.needs_sync == 'true' && steps.sync.outputs.has_changes != 'true'
+        run: echo "Upstream commit changed, but generated OpenCode bundle had no diff."
+
+      - name: Commit, push branch, open PR, and auto-merge if green
+        if: steps.upstream.outputs.needs_sync == 'true' && steps.sync.outputs.has_changes == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECKS_OK: ${{ steps.sync.outputs.checks_ok }}
+          LATEST_SHA: ${{ steps.upstream.outputs.latest_sha }}
+          COMMIT_MSG: ${{ steps.upstream.outputs.commit_message }}
+        run: |
+          BRANCH="sync/upstream-pstack"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -B "$BRANCH"
+          git add -A
+
+          VERSION=$(node -e 'console.log(JSON.parse(require("fs").readFileSync("upstream.json","utf8")).version)')
+          SHORT_SHA="${LATEST_SHA:0:7}"
+          git commit -m "chore(sync): update pstack to v${VERSION} (${SHORT_SHA})"
+          git push --force origin "$BRANCH"
+
+          node <<'EOF'
+          const fs = require("node:fs");
+          const report = JSON.parse(fs.readFileSync("/tmp/sync-report.json", "utf8"));
+          const checkLog = fs.readFileSync("/tmp/check.log", "utf8").trim();
+          const testLog = fs.readFileSync("/tmp/test.log", "utf8").trim();
+          const checksOk = process.env.CHECKS_OK === "true";
+
+          const lines = [
+            `Automated port-forward sync from \`cursor/plugins/pstack\`.`,
+            "",
+            `- **Version:** \`${report.oldVersion ?? "none"}\` -> \`${report.newVersion}\``,
+            `- **Upstream commit:** [\`${report.newCommit.slice(0, 7)}\`](https://github.com/cursor/plugins/commit/${report.newCommit}) (${process.env.COMMIT_MSG})`,
+          ];
+          if (report.oldCommit && report.oldCommit !== report.newCommit) {
+            lines.push(`- **Upstream diff:** https://github.com/cursor/plugins/compare/${report.oldCommit}...${report.newCommit}`);
+          }
+          lines.push(`- **Stats:** ${report.stats.skills ?? "?"} skills (${report.wrappedSkills} with adapter line), ${report.stats.commands ?? "?"} commands, ${report.stats.agents ?? "?"} agents`);
+          if (report.addedSkills?.length) {
+            lines.push(`- **Added skills:** ${report.addedSkills.map((s) => `\`${s}\``).join(", ")}`);
+          }
+          if (report.removedSkills?.length) {
+            lines.push(`- **Removed skills:** ${report.removedSkills.map((s) => `\`${s}\``).join(", ")}`);
+          }
+          lines.push("");
+          if (checksOk) {
+            lines.push("### Validation: PASSED");
+            lines.push("All adapter coverage, link integrity, and unit tests passed. This PR will auto-merge.");
+          } else {
+            lines.push("### Validation: FAILED (`needs-adapter-update`)");
+            lines.push("Upstream introduced an unmapped Cursor term or broke validation. Update `docs/harness/opencode.md` or `scripts/sync-pstack.mjs` before merging.");
+            lines.push("");
+            lines.push("<details><summary>Check & test output</summary>\n\n```text");
+            lines.push(checkLog);
+            if (testLog) {
+              lines.push("---");
+              lines.push(testLog);
+            }
+            lines.push("```\n</details>");
+          }
+          fs.writeFileSync("/tmp/pr-body.md", `${lines.join("\n")}\n`);
+          EOF
+
+          TITLE="chore(sync): update pstack to v${VERSION} (${SHORT_SHA})"
+          EXISTING_PR=$(gh pr list --head "$BRANCH" --base main --state open --json url --jq '.[0].url // ""')
+          if [ -n "$EXISTING_PR" ]; then
+            gh pr edit "$EXISTING_PR" --title "$TITLE" --body-file /tmp/pr-body.md
+            PR_URL="$EXISTING_PR"
+          else
+            PR_URL=$(gh pr create --base main --head "$BRANCH" --title "$TITLE" --body-file /tmp/pr-body.md)
+          fi
+          echo "PR: $PR_URL"
+
+          if [ "$CHECKS_OK" = "true" ]; then
+            gh pr merge "$PR_URL" --squash --delete-branch || gh pr merge "$PR_URL" --auto --squash --delete-branch
+          else
+            gh label create "needs-adapter-update" --color "D93F0B" --description "Upstream pstack added an unmapped Cursor term or broke validation" --force
+            gh pr edit "$PR_URL" --add-label "needs-adapter-update"
+            exit 1
+          fi
